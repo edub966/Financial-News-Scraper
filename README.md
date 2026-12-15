@@ -6,9 +6,9 @@
 
 ## What This Is
 
-A lightweight, automated financial news pipeline that scrapes headlines from eight live RSS feeds across equities, crypto, commodities, forex, earnings, and SEC filings — and stores them in a structured SQLite database for downstream analysis and ML model training.
+A lightweight financial news pipeline configured with nine RSS/Atom feeds across equities, crypto, commodities, forex, earnings, and SEC filings. It stores headlines, sources, URLs and timestamps in SQLite for downstream analysis and future ML work.
 
-This is not a one-off script. It's a continuously running data collection system designed to feed future projects in sentiment analysis, anomaly detection, and end-to-end ML pipelines.
+`scheduler.py` can run it on a loop to build up a dataset over time for future projects in sentiment analysis and anomaly detection. How much has actually been collected depends on how long it has run and which feeds respond; each scrape prints a per-source report.
 
 ---
 
@@ -16,15 +16,17 @@ This is not a one-off script. It's a continuously running data collection system
 
 Most ML trading models fail not because of bad algorithms — they fail because of bad or insufficient data. This pipeline was built to solve that problem from day one by collecting diverse, timestamped financial headlines at scale before any modeling begins.
 
-The core idea: by the time sentiment analysis and anomaly detection projects start, there will already be weeks of labeled, structured news data ready to train on. The scraper is the shovel. The models are what you dig with it.
+The core idea: by the time sentiment analysis and anomaly detection projects start, there will already be a structured, timestamped history of headlines to work from. The stored records are **unlabeled**. Sentiment labels would have to come later, for example from manual annotation of a sample, an off-the-shelf model such as VADER or FinBERT (whose output is a model prediction, not ground truth), or market reactions aligned on `published_utc`.
 
 ---
 
 ## Features
 
-- Scrapes 8 RSS feeds across 6 distinct financial categories
-- Deduplicates articles automatically via URL uniqueness constraint
-- Stores title, source, publish date, and scrape timestamp per article
+- 9 configured RSS/Atom feeds across 6 financial categories (feeds can fail or change; see the per-source report)
+- Deduplicates articles via a URL uniqueness constraint
+- Skips entries without a title or link instead of storing empty rows
+- Stores title, source, URL, the feed's raw publish time, a normalized UTC publish time, and the scrape timestamp
+- Prints a per-source report each run: entries returned, saved, duplicates, skipped, timestamp coverage, and errors; one failing feed does not stop the others
 - Runs on a configurable schedule (default: every 15 minutes)
 - Analyzes collected data by source volume, recency, hourly velocity, and keyword frequency
 - Keyword groups mapped to ML-relevant categories: macro, markets, earnings, filings, crypto, commodities, international, banks
@@ -33,16 +35,21 @@ The core idea: by the time sentiment analysis and anomaly detection projects sta
 
 ## Data Sources
 
-| Source | Category |
+Configured in `scraper.py` (`FEEDS`). Configured does not mean working: run `python scraper.py` to see which feeds returned entries.
+
+| Source name in `FEEDS` | Category |
 |---|---|
 | Yahoo Finance | General markets |
 | WSJ Markets | US equities & trading |
 | MarketWatch | Real-time market headlines |
 | CoinDesk | Crypto |
-| Investing.com Commodities | Oil, gold, futures |
-| Investing.com Forex | Currency & international markets |
-| Investing.com Earnings | Earnings reports & guidance |
-| SEC EDGAR | Official filings (10-K, 10-Q, 8-K, S-1) |
+| Investing Commodities/Futures | Oil, gold, futures |
+| Investing Forex | Currency & international markets |
+| Investing Earnings | Earnings reports & guidance |
+| Investing SEC Filings | Filing news |
+| SEC Current Filings | Official EDGAR filings (Atom) |
+
+SEC asks automated clients to send a descriptive User-Agent with contact information. Set `FEED_USER_AGENT`, for example `export FEED_USER_AGENT="financial-news-scraper you@example.com"`, or the SEC feed may return HTTP 403.
 
 ---
 
@@ -54,6 +61,7 @@ financial-news-scraper/
 ├── database.py       # SQLite schema definition and insert logic
 ├── scheduler.py      # Runs scraper on a timed loop
 ├── analyze.py        # Query and summarize collected data
+├── tests/            # Offline parser, dedup and report tests
 └── news.db           # SQLite database (auto-generated, not committed)
 ```
 
@@ -65,8 +73,8 @@ financial-news-scraper/
 
 ```bash
 # Clone the repo
-git clone https://github.com/erikwoods/financial-news-scraper.git
-cd financial-news-scraper
+git clone https://github.com/edub966/Financial-News-Scraper.git
+cd Financial-News-Scraper
 
 # Create and activate virtual environment
 python -m venv venv
@@ -74,7 +82,8 @@ venv\Scripts\activate        # Windows
 source venv/bin/activate     # Mac/Linux
 
 # Install dependencies
-pip install feedparser requests
+pip install feedparser
+pip install pytest   # optional, for the tests
 ```
 
 ---
@@ -86,9 +95,14 @@ pip install feedparser requests
 python database.py
 ```
 
-**Run a single scrape:**
+**Run a single scrape and print the per-source report:**
 ```bash
-python scraper.py
+python scraper.py           # add --json for a machine-readable report
+```
+
+**Run the offline tests:**
+```bash
+python -m pytest
 ```
 
 **Start the scheduler (runs every 15 minutes indefinitely):**
@@ -113,15 +127,20 @@ CREATE TABLE articles (
     source      TEXT,
     published   TEXT,
     url         TEXT UNIQUE,
-    scraped_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    scraped_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    published_utc TEXT    -- ISO-8601 UTC, NULL if the feed gave no parseable time
 );
 ```
+
+`init_db()` adds `published_utc` to databases created before it existed. `scraped_at` is SQLite's `CURRENT_TIMESTAMP`, which is UTC. `published` keeps the feed's original string; Atom feeds such as EDGAR supply `updated` instead of `published`, and that value is used.
 
 `url` is unique — duplicate articles across feeds are silently dropped on insert. Both `published` (outlet timestamp) and `scraped_at` (pipeline timestamp) are stored because ML models that correlate news with price movements need to know when news actually hit the market, not just when it was collected.
 
 ---
 
 ## Sample Output
+
+Illustrative output of `analyze.py`; the counts depend entirely on how long the collector has run and which feeds responded.
 
 ```
 === Articles by Source ===
@@ -157,7 +176,7 @@ filings: 8 articles
 
 This pipeline is intentionally designed as infrastructure for future projects:
 
-- **Sentiment Tracker:** Plug a HuggingFace or VADER sentiment model into `analyze.py` to score each headline. The `TODO: sentiment scoring` hook is already in the codebase.
+- **Sentiment Tracker:** Add a sentiment scorer (for example VADER or a HuggingFace model) as a separate step that writes predictions to a new column or table, and keep a manually labeled sample to measure it against.
 - **Stock Anomaly Detection:** Use collected headlines as feature input alongside price data. Correlate keyword spikes in the `macro` and `markets` groups with price movement anomalies.
 - **End-to-End ML Pipeline:** Wrap this scraper as the ingestion layer of a full training pipeline with MLflow experiment tracking.
 
